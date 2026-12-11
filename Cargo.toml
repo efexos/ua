@@ -1,0 +1,21 @@
+[package]
+name = "ua"
+version = "0.1.5"
+edition = "2024"
+
+description = "Cross-platform User-Agent generator with best-effort installed browser detection (Chrome/Edge/Firefox/Brave/Opera/Chromium; Safari best-effort)."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/efexos/ua"
+documentation = "https://docs.rs/ua"
+keywords = ["user-agent", "ua", "browser", "http", "fingerprinting"]
+categories = ["web-programming::http-client", "parsing", "os"]
+
+[lib]
+path = "source/lib.rs"
+
+[dependencies]
+thiserror = "2.0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }
