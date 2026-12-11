@@ -30,7 +30,7 @@ Add `ua` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ua = "0.1.5"
+ua = "0.1.6"
 ```
 
 Or run:
