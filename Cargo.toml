@@ -1,6 +1,6 @@
 [package]
 name = "ua"
-version = "0.1.7"
+version = "1.0.0"
 edition = "2024"
 
 description = "Cross-platform User-Agent generator with best-effort installed browser detection (Chrome/Edge/Firefox/Brave/Opera/Chromium; Safari best-effort)."
@@ -13,9 +13,3 @@ categories = ["web-programming::http-client", "parsing", "os"]
 
 [lib]
 path = "source/lib.rs"
-
-[dependencies]
-thiserror = "2.0.23"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }

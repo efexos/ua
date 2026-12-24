@@ -6,13 +6,14 @@
 
 Cross-platform `User-Agent` generator in Rust with best-effort installed browser detection.
 
-`ua` inspects the current host OS, CPU architecture, and installed browsers to build realistic `User-Agent` strings using real installed browser versions when available. It supports **Windows**, **macOS**, and **Linux** with minimal dependencies (`thiserror`, plus `windows-sys` on Windows).
+`ua` inspects the current host OS, CPU architecture, and installed browsers to build realistic `User-Agent` strings using real installed browser versions when available. It supports **Windows**, **macOS**, and **Linux** with **zero external dependencies** across all platforms.
 
 ## Features
 
+- **Zero dependencies**: Built purely on the Rust standard library and direct OS interfaces—no third-party crates.
 - **Cross-platform detection**: Detects OS family (`Windows`, `macOS`, `Linux`), OS version (best-effort), and CPU architecture (`x86_64`, `aarch64`, `armv7`, `x86`).
 - **Installed browser discovery (best-effort)**:
-  - **Windows**: Scans common `ProgramFiles`, `ProgramFiles(x86)`, and `LOCALAPPDATA` paths and reads `.exe` `FileVersion` metadata via the Win32 API.
+  - **Windows**: Scans common `ProgramFiles`, `ProgramFiles(x86)`, and `LOCALAPPDATA` paths and reads `.exe` `FileVersion` metadata directly via `version.dll` (Win32 FFI).
   - **macOS**: Scans `/Applications/*.app` bundles and reads `CFBundleShortVersionString` from `Info.plist` via `plutil` (with `PlistBuddy` fallback).
   - **Linux**: Checks browser binaries in `PATH` (`--version`), plus Flatpak (`flatpak list`) and Snap (`snap list`) installations.
 - **Supported browser families**:
@@ -30,7 +31,7 @@ Add `ua` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ua = "0.1.6"
+ua = "1.0.0"
 ```
 
 Or run:
@@ -104,7 +105,7 @@ fn main() -> Result<(), AgentError> {
 
 | Platform | Detection Sources | Version Source |
 | :--- | :--- | :--- |
-| **Windows** | `ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA` (Chrome, Edge, Firefox, Brave, Opera) | PE `VS_FIXEDFILEINFO` (`GetFileVersionInfoW` / `VerQueryValueW`) |
+| **Windows** | `ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA` (Chrome, Edge, Firefox, Brave, Opera) | PE `VS_FIXEDFILEINFO` via `version.dll` (`GetFileVersionInfoW` / `VerQueryValueW`) |
 | **macOS** | `/Applications/*.app` (Safari, Chrome, Edge, Firefox, Brave, Opera, Chromium) | `Info.plist` (`CFBundleShortVersionString` via `plutil` / `PlistBuddy`) |
 | **Linux** | `PATH` binaries, Flatpak (`flatpak list`), Snap (`snap list`) | `<browser> --version` (stdout/stderr), Flatpak/Snap metadata |
 

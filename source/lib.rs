@@ -1,8 +1,9 @@
 //! `ua` — User-Agent generation and browser detection utilities.
 //!
 //! This crate helps you build *realistic* `User-Agent` strings by detecting installed browsers
-//! and (when possible) using the detected browser version. It is designed for HTTP clients,
-//! automation tools, and apps that need browser-like headers.
+//! and (when possible) using the detected browser version. It has **zero external dependencies**
+//! (built purely on the Rust standard library and direct OS interfaces) and is designed for HTTP
+//! clients, automation tools, and apps that need browser-like headers.
 //!
 //! ## Main API
 //! Most users only need:
@@ -54,23 +55,23 @@
 //! Browser-like headers can be used to reduce false blocks in legitimate automation,
 //! but also can be used for deceptive fingerprinting. Use responsibly and comply
 //! with applicable terms and policies.
+use std::error::Error;
+use std::fmt;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
-use thiserror::Error;
 
 /// Errors returned by platform/browser detection and UA generation.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
     /// The current OS is not recognized/supported by this crate.
-    #[error("unsupported or unknown operating system")]
     UnknownOs,
 
     /// The current CPU architecture is not recognized/supported.
     ///
     /// This crate intentionally errors on unknown architectures to avoid generating misleading
     /// UA strings.
-    #[error("unsupported or unknown CPU architecture: {0}")]
     UnknownArch(String),
 
     /// No supported browsers were detected on this machine.
@@ -78,13 +79,11 @@ pub enum AgentError {
     /// In [`UaStrictness::BestEffort`], you may decide to treat this as a signal to fall back
     /// to a fixed UA of your choice. This crate currently returns an error to force callers
     /// to make an explicit decision.
-    #[error("no supported browsers detected")]
     NoBrowsersDetected,
 
     /// A browser was detected, but its version could not be determined reliably.
     ///
     /// This is only fatal in [`UaStrictness::Real`].
-    #[error("could not determine a reliable browser version for {0}")]
     UnknownBrowserVersion(String),
 
     /// Safari UA generation in `Real` mode is not supported.
@@ -92,9 +91,26 @@ pub enum AgentError {
     /// Safari’s UA includes a WebKit token that is not trivially derivable from the installed
     /// Safari version alone without an additional mapping table, so this crate avoids
     /// claiming "real Safari UA" in strict mode.
-    #[error("real Safari UA is not supported (WebKit token mapping not implemented)")]
     RealSafariNotSupported,
 }
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownOs => f.write_str("unsupported or unknown operating system"),
+            Self::UnknownArch(arch) => write!(f, "unsupported or unknown CPU architecture: {arch}"),
+            Self::NoBrowsersDetected => f.write_str("no supported browsers detected"),
+            Self::UnknownBrowserVersion(browser) => {
+                write!(f, "could not determine a reliable browser version for {browser}")
+            }
+            Self::RealSafariNotSupported => {
+                f.write_str("real Safari UA is not supported (WebKit token mapping not implemented)")
+            }
+        }
+    }
+}
+
+impl Error for AgentError {}
 
 /// High-level OS family used for UA platform tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,7 +707,7 @@ fn parse_version_like(s: &str) -> Option<SemVerish> {
             continue;
         }
 
-        let major: u32 = parts.get(0)?.parse().ok()?;
+        let major: u32 = parts.first()?.parse().ok()?;
         let minor: u32 = parts.get(1)?.parse().ok()?;
         let patch: u32 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
         let build: Option<u32> = parts.get(3).and_then(|x| x.parse().ok());
@@ -1147,7 +1163,7 @@ fn windows_detect_browsers() -> Vec<BrowserInfo> {
     for (kind, name, paths) in candidates {
         if let Some(exe) = paths.iter().find(|p| p.exists()) {
             let exe_str = exe.to_string_lossy().to_string();
-            let version = windows_exe_file_version(exe).ok().flatten();
+            let version = windows_exe_file_version(exe);
             out.push(BrowserInfo {
                 kind,
                 name: name.to_string(),
@@ -1160,91 +1176,333 @@ fn windows_detect_browsers() -> Vec<BrowserInfo> {
     out
 }
 
-/// Read the `FileVersion` metadata from a Windows `.exe` file.
+#[cfg(target_os = "windows")]
+mod win32_version {
+    pub(super) const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
+
+    /// Binary `VS_FIXEDFILEINFO` layout from Microsoft's `verrsrc.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub(super) struct VsFixedFileInfo {
+        pub dw_signature: u32,
+        pub dw_struc_version: u32,
+        pub dw_file_version_ms: u32,
+        pub dw_file_version_ls: u32,
+        pub dw_product_version_ms: u32,
+        pub dw_product_version_ls: u32,
+        pub dw_file_flags_mask: u32,
+        pub dw_file_flags: u32,
+        pub dw_file_os: u32,
+        pub dw_file_type: u32,
+        pub dw_file_subtype: u32,
+        pub dw_file_date_ms: u32,
+        pub dw_file_date_ls: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<VsFixedFileInfo>() == 52);
+
+    #[link(name = "version")]
+    unsafe extern "system" {
+        pub(super) fn GetFileVersionInfoSizeW(
+            lptstr_filename: *const u16,
+            lpdw_handle: *mut u32,
+        ) -> u32;
+        pub(super) fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut core::ffi::c_void,
+        ) -> i32;
+        pub(super) fn VerQueryValueW(
+            p_block: *const core::ffi::c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *mut core::ffi::c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+}
+
+/// Format Windows `VS_FIXEDFILEINFO` version fields (`dwFileVersionMS` / `dwFileVersionLS`)
+/// into a 4-part `major.minor.patch.build` string.
+#[cfg(any(target_os = "windows", test))]
+fn format_win32_file_version(ms: u32, ls: u32) -> String {
+    let major = (ms >> 16) & 0xffff;
+    let minor = ms & 0xffff;
+    let patch = (ls >> 16) & 0xffff;
+    let build = ls & 0xffff;
+    format!("{major}.{minor}.{patch}.{build}")
+}
+
+/// Read the `FileVersion` metadata from a Windows `.exe` file via `version.dll`.
 ///
 /// This is used to generate *more realistic* User-Agent tokens for Chromium-family browsers
 /// (Chrome/Edge/Brave/Opera) and Firefox when installed on Windows.
 ///
 /// ## How it works
-/// Windows executables may embed a *version resource* (VS_VERSION_INFO) that contains a
+/// Windows executables may embed a *version resource* (`VS_VERSION_INFO`) that contains a
 /// `VS_FIXEDFILEINFO` structure. This function:
 ///
-/// 1. Calls [`GetFileVersionInfoSizeW`] to determine how many bytes are needed.
-/// 2. Calls [`GetFileVersionInfoW`] to load the version resource into a buffer.
-/// 3. Calls [`VerQueryValueW`] with the `"\\"` sub-block to obtain a pointer to a
-///    [`VS_FIXEDFILEINFO`] struct.
-/// 4. Extracts the 4-part version:
-///    - `dwFileVersionMS` → major/minor
-///    - `dwFileVersionLS` → patch/build
-///
-/// The result is formatted as: `major.minor.patch.build`.
+/// 1. Calls `GetFileVersionInfoSizeW` to determine how many bytes are needed.
+/// 2. Calls `GetFileVersionInfoW` to load the version resource into a buffer.
+/// 3. Calls `VerQueryValueW` with the `"\\"` sub-block to obtain a pointer to `VS_FIXEDFILEINFO`.
+/// 4. Validates `dwSignature == 0xFEEF04BD` and extracts `dwFileVersionMS` / `dwFileVersionLS`
+///    as `major.minor.patch.build`.
 ///
 /// ## Safety
-/// This function uses `unsafe` because the Windows API returns raw pointers.
-/// The implementation ensures:
-/// - The returned pointer is non-null.
-/// - The returned length is at least `size_of::<VS_FIXEDFILEINFO>()`.
-/// - The buffer stays alive for the duration of the query.
+/// Each Win32 FFI call upholds the following invariants:
+/// - The path is encoded as UTF-16, checked for interior NULs, and NUL-terminated.
+/// - `buf` is sized from `GetFileVersionInfoSizeW` and stays alive for the `VerQueryValueW` query.
+/// - The returned pointer is checked to be non-null and `len >= size_of::<VsFixedFileInfo>()`.
+/// - `std::ptr::read_unaligned` is used because `buf` is 1-byte aligned (`Vec<u8>`).
 ///
-/// If any step fails, this returns `Ok(None)` instead of panicking.
-///
-/// ## Returns
-/// - `Ok(Some(version))` if the version could be extracted.
-/// - `Ok(None)` if the file has no version info or it couldn't be read.
-/// - `Err(...)` only if the OS/arch constraints of the crate require it (rare).
+/// Returns `None` if the file has no version resource, the path contains an interior NUL,
+/// or any Win32 query fails.
 #[cfg(target_os = "windows")]
-fn windows_exe_file_version(path: &Path) -> Result<Option<String>, AgentError> {
-    // Reads FileVersion from the executable version resource using WinAPI.
-    // Requires windows-sys crate features listed at the top of this file.
+fn windows_exe_file_version(path: &Path) -> Option<String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    let mut wide: Vec<u16> = Vec::new();
+    for unit in OsStr::new(path).encode_wide() {
+        if unit == 0 {
+            return None;
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+
+    let mut handle: u32 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `handle` is a valid mutable `u32`.
+    let size = unsafe { win32_version::GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+
+    let buf_len = usize::try_from(size).ok()?;
+    let mut buf = vec![0u8; buf_len];
+
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` has capacity/length `size` bytes.
+    let ok = unsafe {
+        win32_version::GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr().cast())
     };
+    if ok == 0 {
+        return None;
+    }
 
-    let wide: Vec<u16> = OsStr::new(path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    const ROOT_SUBBLOCK: [u16; 2] = [b'\\' as u16, 0];
+    let mut lp: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
 
-    unsafe {
-        let mut handle: u32 = 0;
-        let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle as *mut u32);
-        if size == 0 {
-            return Ok(None);
-        }
+    // SAFETY: `buf` contains the loaded version resource and `ROOT_SUBBLOCK` is NUL-terminated.
+    let queried = unsafe {
+        win32_version::VerQueryValueW(
+            buf.as_ptr().cast(),
+            ROOT_SUBBLOCK.as_ptr(),
+            &mut lp,
+            &mut len,
+        )
+    };
+    if queried == 0
+        || lp.is_null()
+        || (len as usize) < std::mem::size_of::<win32_version::VsFixedFileInfo>()
+    {
+        return None;
+    }
 
-        let mut buf = vec![0u8; size as usize];
-        if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr() as *mut _) == 0 {
-            return Ok(None);
-        }
+    // SAFETY: `VerQueryValueW` succeeded, `lp` points within `buf` for at least `size_of::<VsFixedFileInfo>()`
+    // bytes, and `read_unaligned` handles `Vec<u8>`'s 1-byte alignment.
+    let ffi = unsafe { std::ptr::read_unaligned(lp.cast::<win32_version::VsFixedFileInfo>()) };
+    if ffi.dw_signature != win32_version::VS_FFI_SIGNATURE {
+        return None;
+    }
 
-        let mut lp: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len: u32 = 0;
-        let subblock: [u16; 2] = [b'\\' as u16, 0];
+    Some(format_win32_file_version(
+        ffi.dw_file_version_ms,
+        ffi.dw_file_version_ls,
+    ))
+}
 
-        if VerQueryValueW(
-            buf.as_ptr() as *const _,
-            subblock.as_ptr(),
-            &mut lp as *mut _,
-            &mut len as *mut _,
-        ) == 0
-            || lp.is_null()
-            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
-        {
-            return Ok(None);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let ffi: &VS_FIXEDFILEINFO = &*(lp as *const VS_FIXEDFILEINFO);
+    #[test]
+    fn agent_error_display_messages() {
+        assert_eq!(
+            AgentError::UnknownOs.to_string(),
+            "unsupported or unknown operating system"
+        );
+        assert_eq!(
+            AgentError::UnknownArch("riscv64".to_string()).to_string(),
+            "unsupported or unknown CPU architecture: riscv64"
+        );
+        assert_eq!(
+            AgentError::NoBrowsersDetected.to_string(),
+            "no supported browsers detected"
+        );
+        assert_eq!(
+            AgentError::UnknownBrowserVersion("Google Chrome".to_string()).to_string(),
+            "could not determine a reliable browser version for Google Chrome"
+        );
+        assert_eq!(
+            AgentError::RealSafariNotSupported.to_string(),
+            "real Safari UA is not supported (WebKit token mapping not implemented)"
+        );
+    }
 
-        // FileVersionMS: HIWORD=major, LOWORD=minor
-        // FileVersionLS: HIWORD=patch, LOWORD=build
-        let major = (ffi.dwFileVersionMS >> 16) & 0xffff;
-        let minor = (ffi.dwFileVersionMS) & 0xffff;
-        let patch = (ffi.dwFileVersionLS >> 16) & 0xffff;
-        let build = (ffi.dwFileVersionLS) & 0xffff;
+    #[test]
+    fn agent_error_implements_standard_traits() {
+        fn assert_error_traits<T: Error + Send + Sync + Clone + PartialEq + Eq + 'static>() {}
+        assert_error_traits::<AgentError>();
 
-        Ok(Some(format!("{}.{}.{}.{}", major, minor, patch, build)))
+        let err: Box<dyn Error> = Box::new(AgentError::NoBrowsersDetected);
+        assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn parse_version_like_handles_common_formats() {
+        let chrome = parse_version_like("Google Chrome 120.0.6099.109").unwrap();
+        assert_eq!(
+            (chrome.major, chrome.minor, chrome.patch, chrome.build),
+            (120, 0, 6099, Some(109))
+        );
+
+        let edge = parse_version_like("Microsoft Edge 120.0.2210.77").unwrap();
+        assert_eq!(
+            (edge.major, edge.minor, edge.patch, edge.build),
+            (120, 0, 2210, Some(77))
+        );
+
+        let ff = parse_version_like("Mozilla Firefox 121.0").unwrap();
+        assert_eq!((ff.major, ff.minor, ff.patch, ff.build), (121, 0, 0, None));
+
+        assert!(parse_version_like("no version here").is_none());
+        assert!(parse_version_like("120").is_none());
+    }
+
+    #[test]
+    fn win32_file_version_decoding() {
+        let ms = 120 << 16;
+        let ls = (6099 << 16) | 109;
+        assert_eq!(format_win32_file_version(ms, ls), "120.0.6099.109");
+        assert_eq!(
+            format_win32_file_version(0xFFFF_FFFF, 0xFFFF_FFFF),
+            "65535.65535.65535.65535"
+        );
+    }
+
+    #[test]
+    fn ua_generation_windows_linux_macos() {
+        let v = parse_version_like("120.0.6099.109");
+        let win = PlatformInfo {
+            os: OsFamily::Windows,
+            arch: Arch::X86_64,
+            os_version: None,
+        };
+        assert_eq!(
+            ua_chromium_like(&win, v.clone()),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36"
+        );
+        assert_eq!(
+            ua_edge(&win, v),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36 Edg/120.0.6099.109"
+        );
+
+        let linux = PlatformInfo {
+            os: OsFamily::Linux,
+            arch: Arch::Aarch64,
+            os_version: Some("24.04".to_string()),
+        };
+        assert_eq!(
+            ua_firefox(&linux, parse_version_like("121.0")),
+            "Mozilla/5.0 (X11; Linux aarch64) Gecko/20100101 Firefox/121.0.0"
+        );
+
+        let mac = PlatformInfo {
+            os: OsFamily::MacOS,
+            arch: Arch::Aarch64,
+            os_version: Some("14.2.1".to_string()),
+        };
+        assert_eq!(
+            ua_safari_best_effort(&mac, parse_version_like("17.2")),
+            "Mozilla/5.0 (Macintosh; Mac OS X 14_2_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15"
+        );
+    }
+
+    #[test]
+    fn choose_best_browser_respects_os_preferences_and_real_mode() {
+        let browsers = vec![
+            BrowserInfo {
+                name: "Safari".to_string(),
+                kind: BrowserKind::Safari,
+                path: Some("/Applications/Safari.app".to_string()),
+                version: Some("17.2".to_string()),
+            },
+            BrowserInfo {
+                name: "Google Chrome".to_string(),
+                kind: BrowserKind::Chrome,
+                path: Some("/Applications/Google Chrome.app".to_string()),
+                version: Some("120.0.6099.109".to_string()),
+            },
+            BrowserInfo {
+                name: "Microsoft Edge".to_string(),
+                kind: BrowserKind::Edge,
+                path: Some("msedge.exe".to_string()),
+                version: Some("120.0.2210.77".to_string()),
+            },
+        ];
+
+        let mac = PlatformInfo {
+            os: OsFamily::MacOS,
+            arch: Arch::Aarch64,
+            os_version: None,
+        };
+        assert_eq!(
+            choose_best_browser(&mac, &browsers).map(|b| b.kind),
+            Some(BrowserKind::Safari)
+        );
+        assert_eq!(
+            choose_best_browser_real(&mac, &browsers).map(|b| b.kind),
+            Some(BrowserKind::Chrome)
+        );
+
+        let win = PlatformInfo {
+            os: OsFamily::Windows,
+            arch: Arch::X86_64,
+            os_version: None,
+        };
+        assert_eq!(
+            choose_best_browser(&win, &browsers).map(|b| b.kind),
+            Some(BrowserKind::Edge)
+        );
+    }
+
+    #[test]
+    fn dedupe_browsers_preserves_order_and_removes_duplicates() {
+        let input = vec![
+            BrowserInfo {
+                name: "Google Chrome".to_string(),
+                kind: BrowserKind::Chrome,
+                path: Some("/usr/bin/google-chrome".to_string()),
+                version: Some("120.0.0.0".to_string()),
+            },
+            BrowserInfo {
+                name: "Google Chrome".to_string(),
+                kind: BrowserKind::Chrome,
+                path: Some("/usr/bin/google-chrome".to_string()),
+                version: Some("120.0.0.0".to_string()),
+            },
+            BrowserInfo {
+                name: "Firefox".to_string(),
+                kind: BrowserKind::Firefox,
+                path: Some("/usr/bin/firefox".to_string()),
+                version: Some("121.0".to_string()),
+            },
+        ];
+        let deduped = dedupe_browsers(input);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].kind, BrowserKind::Chrome);
+        assert_eq!(deduped[1].kind, BrowserKind::Firefox);
     }
 }
