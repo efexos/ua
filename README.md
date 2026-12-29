@@ -4,133 +4,125 @@
 [![Docs.rs](https://docs.rs/ua/badge.svg)](https://docs.rs/ua)
 [![License](https://img.shields.io/crates/l/ua.svg)](#license)
 
-Cross-platform `User-Agent` generator in Rust with best-effort installed browser detection.
+Zero-dependency, cross-platform `User-Agent` generator, `Sec-CH-UA*` Client Hints builder, `User-Agent` parser, curated presets, and installed browser detector for Rust.
 
-`ua` inspects the current host OS, CPU architecture, and installed browsers to build realistic `User-Agent` strings using real installed browser versions when available. It supports **Windows**, **macOS**, and **Linux** with **zero external dependencies** across all platforms.
+Built purely on the Rust standard library and direct OS interfaces—**zero third-party dependencies** across Windows, macOS, Linux, and BSD.
 
 ## Features
 
-- **Zero dependencies**: Built purely on the Rust standard library and direct OS interfaces—no third-party crates.
-- **Cross-platform detection**: Detects OS family (`Windows`, `macOS`, `Linux`), OS version (best-effort), and CPU architecture (`x86_64`, `aarch64`, `armv7`, `x86`).
-- **Installed browser discovery (best-effort)**:
-  - **Windows**: Scans common `ProgramFiles`, `ProgramFiles(x86)`, and `LOCALAPPDATA` paths and reads `.exe` `FileVersion` metadata directly via `version.dll` (Win32 FFI).
-  - **macOS**: Scans `/Applications/*.app` bundles and reads `CFBundleShortVersionString` from `Info.plist` via `plutil` (with `PlistBuddy` fallback).
-  - **Linux**: Checks browser binaries in `PATH` (`--version`), plus Flatpak (`flatpak list`) and Snap (`snap list`) installations.
-- **Supported browser families**:
-  - Chromium family: Google Chrome, Microsoft Edge, Chromium, Brave, Opera
-  - Mozilla Firefox
-  - Apple Safari (`BestEffort` mode only)
-- **Configurable strictness**:
-  - `UaStrictness::Real` — requires a detected browser with a parseable version (skips Safari when real-capable browsers are available).
-  - `UaStrictness::BestEffort` — uses detected versions when available and falls back to conservative defaults when version extraction fails.
-- **Composable API**: Use the one-line `build_user_agent` helper or inspect platform and browser details directly with `platform_info`, `detect_browsers`, and `choose_best_browser`.
+- **Zero dependencies**: Pure `std` + direct OS interfaces (`version.dll` / `advapi32.dll` / `ntdll.dll` on Windows; `Info.plist` / LaunchServices on macOS; `PATH` / Flatpak / Snap / `xdg-settings` on Linux & BSD).
+- **Modern UA formats**: Generate either Chrome 110+ **Reduced** (`UaFormat::Reduced`, default) or **Full** (`UaFormat::Full`) User-Agent strings.
+- **Consistent Client Hints (`Sec-CH-UA*` & `Sec-Fetch-*`)**: Automatically generates matching low- and high-entropy Client Hints (with deterministic GREASE brands) for Chromium-family browsers, and omits them for Firefox/Safari.
+- **Fluent `UserAgentBuilder`**: Prefer or require specific browsers, prioritize the OS default browser, override platforms/versions, use `OnceLock`-backed caching, or fall back to built-in presets in headless/CI containers.
+- **Curated Presets & Rotation**: Built-in desktop & mobile (`Android`, `iOS`) presets (`Preset`) plus a deterministic or entropy-seeded `PresetRotator`.
+- **Zero-dep `User-Agent` Parser**: `parse_user_agent` extracts browser family, version, rendering engine, OS/version, CPU arch, device class, reduced-UA status, and bot/CLI detection.
+- **RFC 9110 `ProductUa` Builder**: Validated `product/version (comment; +url)` generator for honest CLI tools, SDKs, and crawlers.
+- **Feature-gated & Modular**: Enable only what you need (`detect`, `client-hints`, `parse`, `presets`, `cli`).
 
 ## Installation
 
-Add `ua` to your `Cargo.toml`:
+```toml
+[dependencies]
+ua = "2.0.0"
+```
+
+Or with minimal features (e.g. without OS browser detection):
 
 ```toml
 [dependencies]
-ua = "1.0.0"
+ua = { version = "2.0.0", default-features = false, features = ["client-hints", "presets"] }
 ```
 
-Or run:
-
-```sh
-cargo add ua
-```
-
-> **Note:** This crate uses Rust edition `2024`.
+> **Note:** Uses Rust edition `2024`.
 
 ## Quick Start
 
-```rust
-use ua::{AgentError, UaStrictness, build_user_agent};
+### Zero-Boilerplate One-Liner
 
-fn main() -> Result<(), AgentError> {
+```rust
+let ua = ua::user_agent();
+println!("{ua}");
+```
+
+### Fluent Builder & Client Hints
+
+```rust
+use ua::{FetchMode, UaFormat, UaStrictness};
+
+fn main() -> Result<(), ua::AgentError> {
+    let generated = ua::builder()
+        .strictness(UaStrictness::BestEffort)
+        .format(UaFormat::Reduced)
+        .prefer_default_browser(true)
+        .fallback_auto()
+        .build()?;
+
+    for (name, value) in generated.headers_with_fetch(FetchMode::Navigate) {
+        println!("{name}: {value}");
+    }
+    Ok(())
+}
+```
+
+### One-Liner (Strict or Best-Effort)
+
+```rust
+use ua::{UaStrictness, build_user_agent};
+
+fn main() -> Result<(), ua::AgentError> {
     let ua = build_user_agent(UaStrictness::BestEffort)?;
     println!("{ua}");
     Ok(())
 }
 ```
 
-### Strict (`Real`) Mode
-
-Use `UaStrictness::Real` when you want to ensure the generated `User-Agent` is derived from an actual detected browser version rather than a fallback:
+### Parsing a `User-Agent`
 
 ```rust
-use ua::{AgentError, UaStrictness, build_user_agent};
+use ua::parse_user_agent;
 
-fn main() -> Result<(), AgentError> {
-    match build_user_agent(UaStrictness::Real) {
-        Ok(ua) => println!("Real UA: {ua}"),
-        Err(AgentError::NoBrowsersDetected) => {
-            // Decide how to handle headless/container environments explicitly
-            eprintln!("No supported browsers found on this machine");
-        }
-        Err(err) => return Err(err),
-    }
+let parsed = parse_user_agent(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+);
+println!("{} {:?} on {} (reduced={})", parsed.browser, parsed.version, parsed.os, parsed.is_reduced);
+```
+
+### RFC 9110 App / Bot `User-Agent`
+
+```rust
+use ua::{ProductUa, platform_info};
+
+fn main() -> Result<(), ua::AgentError> {
+    let plat = platform_info()?;
+    let ua = ProductUa::new("my-cli", "1.0.0")
+        .platform(&plat)
+        .url("https://example.com")
+        .build()?;
+    println!("{ua}");
     Ok(())
 }
 ```
 
-### Inspecting Platform & Installed Browsers
+## CLI Usage
 
-If you want custom selection logic or visibility into what was detected:
+Enable the `cli` feature:
 
-```rust
-use ua::{AgentError, choose_best_browser, detect_browsers, platform_info};
-
-fn main() -> Result<(), AgentError> {
-    let platform = platform_info()?;
-    println!("Platform: {:?}", platform);
-
-    let browsers = detect_browsers();
-    for browser in &browsers {
-        println!(
-            "- {} ({:?}) version={:?} path={:?}",
-            browser.name, browser.kind, browser.version, browser.path
-        );
-    }
-
-    if let Some(best) = choose_best_browser(&platform, &browsers) {
-        println!("Preferred browser: {}", best.name);
-    }
-
-    Ok(())
-}
+```sh
+cargo run --features cli -- --headers --fallback
+cargo run --features cli -- --list
+cargo run --features cli -- --browser chrome --default --fallback
+cargo run --features cli -- --parse "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 ```
 
-## How Detection Works
+## Feature Flags
 
-| Platform | Detection Sources | Version Source |
+| Feature | Default | Description |
 | :--- | :--- | :--- |
-| **Windows** | `ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA` (Chrome, Edge, Firefox, Brave, Opera) | PE `VS_FIXEDFILEINFO` via `version.dll` (`GetFileVersionInfoW` / `VerQueryValueW`) |
-| **macOS** | `/Applications/*.app` (Safari, Chrome, Edge, Firefox, Brave, Opera, Chromium) | `Info.plist` (`CFBundleShortVersionString` via `plutil` / `PlistBuddy`) |
-| **Linux** | `PATH` binaries, Flatpak (`flatpak list`), Snap (`snap list`) | `<browser> --version` (stdout/stderr), Flatpak/Snap metadata |
-
-### Browser Preference Order
-
-When multiple browsers are installed, `ua` selects one based on OS-specific preference:
-
-- **Windows**: Edge → Chrome → Brave → Opera → Chromium → Firefox → Safari
-- **macOS**: Safari → Chrome → Brave → Opera → Chromium → Firefox → Edge *(in `Real` mode, Safari is skipped in favor of real-capable browsers)*
-- **Linux**: Chrome → Chromium → Firefox → Edge → Brave → Opera → Safari
-
-## Strictness & Error Handling
-
-`build_user_agent` returns `Result<String, AgentError>`:
-
-- `AgentError::UnknownOs` — current OS is not Windows, macOS, or Linux.
-- `AgentError::UnknownArch(String)` — CPU architecture is not recognized (`x86_64`, `aarch64`, `armv7`, `x86`).
-- `AgentError::NoBrowsersDetected` — no supported browsers were found (returned in both modes so callers can choose their own fallback).
-- `AgentError::UnknownBrowserVersion(String)` — returned in `Real` mode when a browser is found but its version cannot be parsed.
-- `AgentError::RealSafariNotSupported` — returned in `Real` mode when Safari is the only selectable browser (Safari's WebKit token mapping cannot be reliably derived from the app version alone).
-
-## Non-Goals & Responsible Use
-
-- This crate generates `User-Agent` headers only and does **not** perform full browser fingerprint emulation. For more browser-like HTTP behavior, consider pairing it with appropriate `Sec-CH-UA` and `Sec-Fetch-*` headers.
-- Browser-like headers can reduce false positives in legitimate automation, but can also be misused. Please use this crate responsibly and in compliance with applicable terms of service and policies.
+| `detect` | Yes | OS browser & default-browser detection + `cached_browsers` / `build_user_agent` |
+| `client-hints` | Yes | `ClientHints`, `FetchMode`, and `GeneratedUa::headers*` methods |
+| `parse` | Yes | `parse_user_agent` and `ParsedUserAgent` |
+| `presets` | Yes | Built-in `Preset` profiles, `PresetRotator`, and builder `fallback_*` methods |
+| `cli` | No | Enables the `ua` CLI binary (`src/main.rs`) |
 
 ## License
 

@@ -1,15 +1,29 @@
 [package]
 name = "ua"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 
-description = "Cross-platform User-Agent generator with best-effort installed browser detection (Chrome/Edge/Firefox/Brave/Opera/Chromium; Safari best-effort)."
+description = "Zero-dependency cross-platform User-Agent generator, Client Hints builder, UA parser, presets, and installed browser detector."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/efexos/ua"
 documentation = "https://docs.rs/ua"
-keywords = ["user-agent", "ua", "browser", "http", "fingerprinting"]
+keywords = ["user-agent", "ua", "browser", "client-hints", "http"]
 categories = ["web-programming::http-client", "parsing", "os"]
 
-[lib]
-path = "source/lib.rs"
+[features]
+default = ["detect", "client-hints", "parse", "presets"]
+detect = []
+client-hints = []
+parse = []
+presets = []
+cli = ["detect", "client-hints", "parse", "presets"]
+
+[[bin]]
+name = "ua"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "headers"
+required-features = ["detect", "client-hints", "presets"]
